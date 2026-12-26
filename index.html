@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Alpha One: Hand FPS</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#e8f0d8;font-family:system-ui,sans-serif}
+canvas#game{display:block}
+.nv canvas#game,.nv #box{filter:brightness(2.4) sepia(1) hue-rotate(55deg) saturate(3)}
+@media (orientation:portrait){body{position:fixed;top:0;left:100vw;width:100vh;height:100vw;transform-origin:0 0;transform:rotate(90deg)}}
+#box{z-index:3;position:fixed;right:8px;bottom:8px;width:200px;height:150px;border:2px solid #9c6;transform:scaleX(-1)}
+#box video,#box canvas{position:absolute;width:100%;height:100%}
+#hud{position:fixed;left:10px;top:8px;font-weight:700;text-shadow:0 1px 3px #000}
+#radio{position:fixed;left:50%;top:40px;transform:translateX(-50%);color:#ffd34d;text-shadow:0 1px 3px #000;white-space:nowrap}
+#cross{position:fixed;left:50%;top:50%;width:14px;height:14px;margin:-9px;border:2px solid #fff;border-radius:50%}
+#start{position:fixed;inset:0;background:#1b2416;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;line-height:1.6}
+button{font-size:20px;padding:10px 30px;background:#c8a33a;border:0;font-weight:700}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="cross"></div>
+<div id="hud"></div>
+<div id="radio"></div>
+<div id="box"><video id="cam" playsinline muted></video><canvas id="ov" width="200" height="150"></canvas></div>
+<div id="start">
+  <b>Alpha One</b>
+  <div>Right hand: aim. Make a fist to fire.<br>Show 1–4 fingers to change gun.<br>Left hand: move. Pinch to toggle night vision.</div>
+  <button id="go">Start</button>
+</div>
+<script type="module">
+const V='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const THREE_URL='https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+const MODEL='https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const $=id=>document.getElementById(id);
+
+// front camera preview opens as soon as the page loads
+let camReady;
+function openCamera(){
+  camReady=(async()=>{
+    if(!navigator.mediaDevices)throw new Error('Open this page from an https link in Chrome');
+    $('cam').srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:640,height:480}});
+    await $('cam').play();
+  })();
+  camReady.catch(e=>{$('go').textContent='Camera error: '+e.message+' (tap to retry)';camReady=null;});
+  return camReady;
+}
+openCamera();
+
+async function start(){
+  $('go').textContent='Loading...';
+  await (camReady||openCamera());
+  const THREE=await import(THREE_URL);
+  const {HandLandmarker,FilesetResolver}=await import(V+'/vision_bundle.mjs');
+  const landmarker=await HandLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(V+'/wasm'),
+    {baseOptions:{modelAssetPath:MODEL},runningMode:'VIDEO',numHands:2});
+  const video=$('cam');
+  $('start').remove();
+
+  const renderer=new THREE.WebGLRenderer({canvas:$('game'),antialias:true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));
+  const scene=new THREE.Scene();
+  scene.background=new THREE.Color(0x0b0d14);
+  const cam=new THREE.PerspectiveCamera(70,1,0.1,100);
+  cam.position.set(0,1.6,16);
+  const resize=()=>{const W=Math.max(innerWidth,innerHeight),H=Math.min(innerWidth,innerHeight);renderer.setSize(W,H);cam.aspect=W/H;cam.updateProjectionMatrix();};
+  addEventListener('resize',resize);resize();
+  scene.add(new THREE.AmbientLight(0xffffff,0.35),cam);
+
+  const solids=[],walls=[];
+  function box(x,y,z,w,h,d,color){
+    const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),new THREE.MeshStandardMaterial({color}));
+    m.position.set(x,y,z);scene.add(m);solids.push(m);return m;
+  }
+  box(0,-0.5,0,40,1,40,0x4a4a44);
+  for(const [x,z,w,d] of [[0,-20,40,1],[0,20,40,1],[-20,0,1,40],[20,0,1,40],[-8,-8,2,2],[8,-8,2,2],[-8,8,2,2],[8,8,2,2],[0,0,8,1]]){
+    box(x,2,z,w,4,d,0x8a7a62);walls.push({x,z,hw:w/2+0.4,hd:d/2+0.4});
+  }
+  for(const [x,z] of [[-10,-10],[10,-10],[-10,10],[10,10]]){
+    const bulb=new THREE.Mesh(new THREE.SphereGeometry(0.3),new THREE.MeshBasicMaterial({color:0xfff2b0}));
+    bulb.position.set(x,3.6,z);
+    bulb.userData.light=new THREE.PointLight(0xffdd99,40,18);
+    bulb.userData.light.position.copy(bulb.position);
+    scene.add(bulb,bulb.userData.light);solids.push(bulb);
+  }
+
+  const GUNS=[
+    {name:'Desert Eagle',dmg:50,rate:0.5,mag:7,pellets:1,tone:90},
+    {name:'AK-47',dmg:25,rate:0.12,mag:30,pellets:1,tone:140},
+    {name:'P90',dmg:15,rate:0.07,mag:50,pellets:1,tone:240},
+    {name:'Shotgun',dmg:14,rate:0.9,mag:6,pellets:8,tone:60}];
+  GUNS.forEach(g=>g.ammo=g.mag);
+  let gi=1,health=200,kills=0,deadFor=0,yaw=0,pitch=0,cool=0,reload=0;
+  const gunMesh=new THREE.Mesh(new THREE.BoxGeometry(0.09,0.11,0.6),new THREE.MeshStandardMaterial({color:0x333333}));
+  gunMesh.position.set(0.25,-0.22,-0.6);cam.add(gunMesh);
+  const flash=new THREE.PointLight(0xffaa33,0,10);
+  flash.position.set(0.25,-0.2,-1);cam.add(flash);
+
+  const radio=(t)=>{$('radio').textContent=t;speechSynthesis.cancel();speechSynthesis.speak(new SpeechSynthesisUtterance(t));};
+  const audio=new AudioContext();
+  function bang(freq){
+    const o=audio.createOscillator(),g=audio.createGain(),t=audio.currentTime;
+    o.type='sawtooth';o.frequency.setValueAtTime(freq,t);o.frequency.exponentialRampToValueAtTime(30,t+0.15);
+    g.gain.setValueAtTime(0.3,t);g.gain.exponentialRampToValueAtTime(0.001,t+0.18);
+    o.connect(g).connect(audio.destination);o.start(t);o.stop(t+0.2);
+  }
+
+  const bots=[[-12,-14],[0,-15],[12,-14]].map(([x,z])=>{
+    const m=box(x,0.9,z,0.8,1.8,0.5,0xaa3333);
+    m.userData.bot={hp:200,home:[x,z],wait:0,timer:2};return m;
+  });
+
+  const ray=new THREE.Raycaster();
+  const look=(sx=0,sy=0)=>{ray.setFromCamera({x:sx,y:sy},cam);return ray.intersectObjects(solids.filter(o=>o.visible),false)[0];};
+
+  function shoot(){
+    const g=GUNS[gi];
+    if(cool>0||reload>0)return;
+    g.ammo--;cool=g.rate;flash.intensity=15;bang(g.tone);
+    navigator.vibrate?.(30);
+    for(let i=0;i<g.pellets;i++){
+      const s=g.pellets>1?0.12:0.01;
+      const hit=look((Math.random()-0.5)*s,(Math.random()-0.5)*s);
+      if(!hit)continue;
+      const o=hit.object,b=o.userData.bot;
+      const spark=new THREE.Mesh(new THREE.SphereGeometry(0.06),new THREE.MeshBasicMaterial({color:0xffcc44}));
+      spark.position.copy(hit.point);scene.add(spark);setTimeout(()=>scene.remove(spark),120);
+      if(o.userData.light){o.visible=false;o.userData.light.visible=false;}
+      if(b&&o.visible){
+        b.hp-=g.dmg;
+        if(b.hp<=0){
+          o.visible=false;kills++;
+          b.wait=Math.round(5+55*Math.min(kills,20)/20);
+          radio('Enemy down. Good work, Alpha One.');
+        }
+      }
+    }
+    if(g.ammo<=0){reload=1.8;radio('Reloading');}
+  }
+
+  const ov=$('ov').getContext('2d');
+  let L=null,R=null,lastT=-1,fingers=0,held=0,pinched=false;
+  const d=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+  const count=h=>[8,12,16,20].filter(t=>d(h[t],h[0])>d(h[t-2],h[0])*1.1).length;
+
+  function track(){
+    if(video.currentTime===lastT)return;
+    lastT=video.currentTime;
+    L=R=null;ov.clearRect(0,0,200,150);ov.fillStyle='#af6';
+    for(const h of landmarker.detectForVideo(video,performance.now()).landmarks){
+      if(1-h[9].x<0.5)L=h;else R=h;
+      h.forEach(p=>ov.fillRect(p.x*200-2,p.y*150-2,4,4));
+    }
+  }
+
+  function update(dt){
+    cool-=dt;flash.intensity*=0.6;
+    if(reload>0&&(reload-=dt)<=0)GUNS[gi].ammo=GUNS[gi].mag;
+    for(const m of bots){
+      const b=m.userData.bot;
+      if(!m.visible){
+        if((b.wait-=dt)<=0){m.visible=true;b.hp=200;m.position.set(b.home[0],0.9,b.home[1]);}
+        continue;
+      }
+      const dx=cam.position.x-m.position.x,dz=cam.position.z-m.position.z,dist=Math.hypot(dx,dz);
+      // bots act only when nothing blocks their view
+      ray.set(m.position,new THREE.Vector3(dx,0,dz).normalize());
+      const blocker=ray.intersectObjects(solids.filter(o=>o!==m&&o.visible),false)[0];
+      if(deadFor>0||(blocker&&blocker.distance<dist))continue;
+      if(dist>7){m.position.x+=dx/dist*dt;m.position.z+=dz/dist*dt;}
+      if((b.timer-=dt)<=0){
+        b.timer=1.5;bang(110);
+        if(Math.random()<0.4)health-=25;
+      }
+    }
+    if(health<=0&&deadFor<=0){deadFor=5;radio('Alpha One is down');}
+    if(deadFor>0){
+      if((deadFor-=dt)<=0){health=200;cam.position.set(0,1.6,16);}
+      return;
+    }
+    if(R){
+      const dx=1-R[9].x-0.75,dy=R[9].y-0.5;
+      if(Math.abs(dx)>0.05)yaw-=dx*7*dt;
+      if(Math.abs(dy)>0.08)pitch=Math.max(-1,Math.min(1,pitch-dy*3*dt));
+      const n=count(R);
+      held=n===fingers?held+dt:0;fingers=n;
+      if(n===0)shoot();
+      else if(held>0.8&&n-1!==gi){gi=n-1;reload=0;radio(GUNS[gi].name);}
+    }
+    if(L){
+      const s=1-L[9].x-0.25,f=0.6-L[9].y;
+      const mf=Math.abs(f)>0.1?Math.sign(f)*4*dt:0,ms=Math.abs(s)>0.08?Math.sign(s)*3*dt:0;
+      const x=cam.position.x-Math.sin(yaw)*mf+Math.cos(yaw)*ms;
+      const z=cam.position.z-Math.cos(yaw)*mf-Math.sin(yaw)*ms;
+      const free=(a,b)=>!walls.some(w=>Math.abs(a-w.x)<w.hw&&Math.abs(b-w.z)<w.hd);
+      if(free(x,cam.position.z))cam.position.x=x;
+      if(free(cam.position.x,z))cam.position.z=z;
+      const p=d(L[4],L[8])<0.05;
+      if(p&&!pinched)document.body.classList.toggle('nv');
+      pinched=p;
+    }
+    cam.rotation.set(pitch,yaw,0,'YXZ');
+  }
+
+  radio('Alpha One, this is command. Clear the area. Over.');
+  let last=performance.now();
+  renderer.setAnimationLoop(()=>{
+    const now=performance.now(),dt=Math.min((now-last)/1000,0.1);last=now;
+    track();update(dt);
+    $('hud').textContent=deadFor>0?`Respawn in ${Math.ceil(deadFor)}`:`Health ${Math.max(0,health)}  |  ${GUNS[gi].name} ${GUNS[gi].ammo}  |  Kills ${kills}`;
+    renderer.render(scene,cam);
+  });
+}
+$('go').onclick=()=>{
+  document.documentElement.requestFullscreen?.().then(()=>screen.orientation.lock('landscape')).catch(()=>{});
+  start().catch(e=>{$('go').textContent='Error: '+e.message;});
+};
+</script>
+</body>
+</html>
